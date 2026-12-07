@@ -626,7 +626,7 @@ export class AcpAgentProcess {
         connection.agent.request(methods.agent.initialize, {
           protocolVersion: PROTOCOL_VERSION,
           clientCapabilities: {},
-          clientInfo: { name: PLUGIN_ID, version: '0.2.2' },
+          clientInfo: { name: PLUGIN_ID, version: '0.2.3' },
         }),
         exited,
         timeout,

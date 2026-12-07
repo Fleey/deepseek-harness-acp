@@ -10596,7 +10596,7 @@ var AcpAgentProcess = class {
 					clientCapabilities: {},
 					clientInfo: {
 						name: PLUGIN_ID,
-						version: "0.2.2"
+						version: "0.2.3"
 					}
 				}),
 				exited,
