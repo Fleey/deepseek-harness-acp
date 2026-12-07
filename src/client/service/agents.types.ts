@@ -1,4 +1,4 @@
-import type { AcpAgentProfile, AcpModelProfile, ImageInputMode, PermissionPolicy } from '../../shared/types.ts'
+import type { AcpAgentProfile, AcpModelProfile, ImageInputMode, PermissionPolicy, ProcessMode } from '../../shared/types.ts'
 import type { ConfigForm, JsonValue, LlmDiscoveredModel, LlmRemote } from '../types/runtime.ts'
 
 /** One configured ACP agent as the settings page lists it. */
@@ -30,6 +30,7 @@ export interface AgentDraft {
   authMethod: string
   permission: PermissionPolicy
   imageInput: ImageInputMode
+  processMode: ProcessMode
   models: AcpModelProfile[]
 }
 

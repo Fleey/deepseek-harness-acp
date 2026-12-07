@@ -12,6 +12,13 @@ type SystemPromptMode = 'drop' | 'forward';
  * declares in its ACP handshake; the other two override an agent that misreports them.
  */
 type ImageInputMode = 'auto' | 'force' | 'off';
+/**
+ * How subprocesses are scoped for a route. `shared` keeps one process for every session on
+ * the route; `per-session` isolates each dsh chat session, each ephemeral turn (disposed
+ * right after it finishes), and metadata probing into separate processes, for agents whose
+ * stdio host allows only one active ACP session per connection (such as CodeBuddy / WorkBuddy).
+ */
+type ProcessMode = 'shared' | 'per-session';
 interface AcpModelProfile {
   id: string;
   name?: string;
@@ -29,6 +36,7 @@ interface AcpAgentProfile {
   discoverModels: boolean;
   permission: PermissionPolicy;
   imageInput: ImageInputMode;
+  processMode: ProcessMode;
   systemPrompt: SystemPromptMode;
   showToolCalls: boolean;
   contextWindow: number;
@@ -162,7 +170,7 @@ declare class AcpAdapter extends LlmAdapter {
   private readonly profiles;
   private readonly contextWindows;
   private readonly capabilities;
-  private readonly agents;
+  private readonly routes;
   private readonly bindings;
   private readonly turns;
   private readonly retryPolicy;
@@ -217,7 +225,11 @@ declare class AcpAdapter extends LlmAdapter {
    * it answered in full, so only a cancel this side asked for is an abort.
    */
   private cancelled;
-  private agent;
+  private pool;
+  private primaryProcess;
+  private metadataProcess;
+  private createProcess;
+  private disposePool;
   private cwdOf;
   private dropBindings;
 }
@@ -226,4 +238,4 @@ declare class AcpAdapter extends LlmAdapter {
 declare const name = "dsh-tauri-acp";
 declare const inject: string[];
 //#endregion
-export { AcpAdapter, type AcpAgentProfile, type AcpModelProfile, Config, type PermissionPolicy, type SystemPromptMode, apply, inject, name };
+export { AcpAdapter, type AcpAgentProfile, type AcpModelProfile, Config, type ImageInputMode, type PermissionPolicy, type ProcessMode, type SystemPromptMode, apply, inject, name };

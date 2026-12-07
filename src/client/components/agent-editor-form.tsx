@@ -1,5 +1,5 @@
 import type { ReactElement, ReactNode } from 'react'
-import type { ImageInputMode, PermissionPolicy } from '../../shared/types.ts'
+import type { ImageInputMode, PermissionPolicy, ProcessMode } from '../../shared/types.ts'
 import type { Translate } from '../locales/index.ts'
 import type { AgentDraft } from '../service/agents.types.ts'
 import type { Message } from './agents-section.tsx'
@@ -40,6 +40,15 @@ const IMAGE_INPUTS: readonly { value: ImageInputMode, key: 'imageInputAuto' | 'i
 
 function isImageInput(value: string): value is ImageInputMode {
   return IMAGE_INPUTS.some(option => option.value === value)
+}
+
+const PROCESS_MODES: readonly { value: ProcessMode, key: 'processModeShared' | 'processModePerSession' }[] = [
+  { value: 'shared', key: 'processModeShared' },
+  { value: 'per-session', key: 'processModePerSession' },
+]
+
+function isProcessMode(value: string): value is ProcessMode {
+  return PROCESS_MODES.some(option => option.value === value)
 }
 
 function Field({ label, hint, children }: { label: string, hint?: string, children: ReactNode }): ReactElement {
@@ -144,6 +153,19 @@ export function AgentEditorForm(props: AgentEditorFormProps): ReactElement {
           }}
         >
           {IMAGE_INPUTS.map(option => <option key={option.value} value={option.value}>{t(option.key)}</option>)}
+        </select>
+      </Field>
+      <Field label={t('processMode')} hint={t('processModeHint')}>
+        <select
+          className="dta-input"
+          value={draft.processMode}
+          disabled={disabled}
+          onChange={(event) => {
+            if (isProcessMode(event.target.value))
+              onChange({ processMode: event.target.value })
+          }}
+        >
+          {PROCESS_MODES.map(option => <option key={option.value} value={option.value}>{t(option.key)}</option>)}
         </select>
       </Field>
       <div className="dta-field">

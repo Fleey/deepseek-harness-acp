@@ -46,6 +46,7 @@ const AcpAgentProfile = z.object({
 		"force",
 		"off"
 	]).default("auto"),
+	processMode: z.union(["shared", "per-session"]).default("shared"),
 	systemPrompt: z.union(["drop", "forward"]).default("drop"),
 	showToolCalls: z.boolean().default(true),
 	contextWindow: z.natural().default(DEFAULT_CONTEXT_WINDOW),
@@ -10124,6 +10125,77 @@ var PromptCapabilitiesCache = class {
 //#region src/host/service/acp-agent.ts
 const AUTH_REQUIRED_CODE = -32e3;
 const STDERR_TAIL_BYTES = 4096;
+const KILL_GRACE_MS = 3e3;
+const STRIPPED_ENV_KEYS = new Set(["SERVER__PORT", "SERVER__HOST"]);
+/**
+* Drop fixed-port flags (`--port <n>` / `--port=<n>`) when running multiple stdio processes
+* for one route in `per-session` mode so concurrent agents do not collide with `EADDRINUSE`.
+*/
+function stripPortArgs(args) {
+	const result = [];
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (arg === "--port") {
+			const next = args[i + 1];
+			if (next !== void 0 && !next.startsWith("-")) i += 1;
+			continue;
+		}
+		if (arg.startsWith("--port=")) continue;
+		result.push(arg);
+	}
+	return result;
+}
+/** Drop fixed listener env vars (`SERVER__PORT` / `SERVER__HOST`) for `per-session` stdio spawns. */
+function stripServerEnv(env) {
+	const result = {};
+	for (const [key, value] of Object.entries(env)) {
+		if (STRIPPED_ENV_KEYS.has(key.toUpperCase())) continue;
+		result[key] = value;
+	}
+	return result;
+}
+/** Signal the spawned process group (POSIX) or process tree (Windows) so wrappers like `npx` leave no orphans. */
+function signalTree(child, signal) {
+	const pid = child.pid;
+	if (pid === void 0) return;
+	if (process.platform === "win32") {
+		if (child.exitCode === null && child.signalCode === null) spawn("taskkill", [
+			"/pid",
+			String(pid),
+			"/t",
+			"/f"
+		], {
+			stdio: "ignore",
+			windowsHide: true
+		}).once("error", () => {
+			try {
+				child.kill(signal);
+			} catch {}
+		});
+		return;
+	}
+	try {
+		process.kill(-pid, signal);
+	} catch (error) {
+		if (error.code !== "ESRCH" && child.exitCode === null && child.signalCode === null) try {
+			child.kill(signal);
+		} catch {}
+	}
+}
+function terminateTree(child, force = false) {
+	if (child.pid === void 0) return;
+	if (force) {
+		signalTree(child, "SIGKILL");
+		return;
+	}
+	signalTree(child, "SIGTERM");
+	if (process.platform === "win32" || child.exitCode !== null || child.signalCode !== null) return;
+	const timer = setTimeout(() => {
+		if (child.exitCode === null && child.signalCode === null) signalTree(child, "SIGKILL");
+	}, KILL_GRACE_MS);
+	timer.unref();
+	child.once("exit", () => clearTimeout(timer));
+}
 function selectOption(options, category) {
 	const option = options?.find((item) => item.category === category && item.type === "select");
 	if (option === void 0 || option.type !== "select") return void 0;
@@ -10223,6 +10295,7 @@ function abortError() {
 }
 var AcpAgentProcess = class {
 	live;
+	pending;
 	starting;
 	generationCounter = 0;
 	disposed = false;
@@ -10415,13 +10488,21 @@ var AcpAgentProcess = class {
 	}
 	teardown() {
 		const live = this.live;
+		const pending = this.pending;
 		this.live = void 0;
+		this.pending = void 0;
 		this.starting = void 0;
 		this.listeners.clear();
-		if (live === void 0) return;
-		live.connection.close();
-		live.child.stdin?.end();
-		if (live.child.exitCode === null && live.child.signalCode === null) live.child.kill("SIGTERM");
+		if (pending !== void 0) {
+			pending.connection.close();
+			pending.child.stdin?.end();
+			terminateTree(pending.child, true);
+		}
+		if (live !== void 0) {
+			live.connection.close();
+			live.child.stdin?.end();
+			terminateTree(live.child);
+		}
 	}
 	agentModel(model) {
 		return model === "default" ? this.defaults?.model : model;
@@ -10454,29 +10535,35 @@ var AcpAgentProcess = class {
 	}
 	ensure(signal) {
 		if (this.disposed) return Promise.reject(new LlmError(`${PLUGIN_ID}: ACP agent "${this.options.route}" was disposed`, "TRANSPORT"));
+		if (signal?.aborted) return Promise.reject(abortError());
 		if (this.live !== void 0) return Promise.resolve(this.live);
-		this.starting ??= this.start().finally(() => {
-			this.starting = void 0;
+		const starting = this.starting ??= this.start().finally(() => {
+			if (this.starting === starting) this.starting = void 0;
 		});
-		return this.withAbort(this.starting, signal);
+		return this.withAbort(starting, signal);
 	}
 	async start() {
 		const profile = this.options.profile();
 		const generation = ++this.generationCounter;
 		this.stderrTail = "";
-		const child = spawn(profile.command, profile.args, {
+		const perSession = profile.processMode === "per-session";
+		const args = perSession ? stripPortArgs(profile.args) : profile.args;
+		const mergedEnv = {
+			...process.env,
+			...profile.env
+		};
+		const env = perSession ? stripServerEnv(mergedEnv) : mergedEnv;
+		const child = spawn(profile.command, args, {
 			cwd: profile.cwd ?? homedir(),
-			env: {
-				...process.env,
-				...profile.env
-			},
+			env,
 			stdio: [
 				"pipe",
 				"pipe",
 				"pipe"
 			],
 			windowsHide: true,
-			shell: process.platform === "win32"
+			shell: process.platform === "win32",
+			detached: process.platform !== "win32"
 		});
 		child.stderr?.setEncoding("utf8");
 		child.stderr?.on("data", (chunk) => {
@@ -10491,6 +10578,12 @@ var AcpAgentProcess = class {
 			this.listeners.get(params.sessionId)?.(params.update);
 			return Promise.resolve();
 		}).onRequest(methods.client.session.requestPermission, ({ params }) => this.options.onPermission(params.sessionId, params)).connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)));
+		const pending = {
+			child,
+			connection,
+			generation
+		};
+		this.pending = pending;
 		let timer;
 		const timeout = new Promise((_, reject) => {
 			timer = setTimeout(() => reject(this.startError(`initialize timed out after ${profile.startupTimeoutMs}ms`)), profile.startupTimeoutMs);
@@ -10510,20 +10603,35 @@ var AcpAgentProcess = class {
 				timeout
 			]);
 		} catch (error) {
+			if (this.pending === pending) this.pending = void 0;
 			connection.close();
-			if (child.exitCode === null) child.kill("SIGKILL");
+			terminateTree(child, true);
 			throw error instanceof LlmError ? error : this.startError(`initialize failed: ${describeError(error)}`, error);
 		} finally {
 			clearTimeout(timer);
 		}
+		if (this.disposed || this.pending !== pending) {
+			connection.close();
+			terminateTree(child, true);
+			throw new LlmError(`${PLUGIN_ID}: ACP agent "${this.options.route}" was disposed`, "TRANSPORT");
+		}
 		if (profile.authMethod !== void 0) try {
 			await Promise.race([connection.agent.request(methods.agent.authenticate, { methodId: profile.authMethod }), exited]);
 		} catch (error) {
+			const cancelled = this.disposed || this.pending !== pending;
+			if (this.pending === pending) this.pending = void 0;
 			connection.close();
-			if (child.exitCode === null) child.kill("SIGKILL");
+			terminateTree(child, true);
+			if (cancelled) throw new LlmError(`${PLUGIN_ID}: ACP agent "${this.options.route}" was disposed`, "TRANSPORT");
 			const available = (init.authMethods ?? []).map((method) => method.id).join(", ");
 			throw new LlmError(`${PLUGIN_ID}: ACP agent "${this.options.route}" rejected authMethod "${profile.authMethod}"${available.length > 0 ? ` (available: ${available})` : ""}: ${describeError(error)}${this.stderrSuffix()}`, "MISSING_CREDENTIAL", { cause: error });
 		}
+		if (this.disposed || this.pending !== pending) {
+			connection.close();
+			terminateTree(child, true);
+			throw new LlmError(`${PLUGIN_ID}: ACP agent "${this.options.route}" was disposed`, "TRANSPORT");
+		}
+		this.pending = void 0;
 		const live = {
 			child,
 			connection,
@@ -10537,6 +10645,7 @@ var AcpAgentProcess = class {
 				this.live = void 0;
 				this.listeners.clear();
 				connection.close();
+				signalTree(child, "SIGTERM");
 			}
 		});
 		this.live = live;
@@ -11053,9 +11162,9 @@ function failureOf(error) {
 	return failure("TRANSPORT", error instanceof Error ? error.message : String(error));
 }
 var AcpAdapter = class extends LlmAdapter {
-	agents = /* @__PURE__ */ new Map();
+	routes = /* @__PURE__ */ new Map();
 	bindings = /* @__PURE__ */ new Map();
-	turns = /* @__PURE__ */ new Map();
+	turns = /* @__PURE__ */ new WeakMap();
 	retryPolicy = resolveRetryPolicy(NO_RETRY, `${PLUGIN_ID}: retryPolicy`);
 	constructor(host, profiles, contextWindows = new ContextWindows(), capabilities = new PromptCapabilitiesCache()) {
 		super();
@@ -11066,19 +11175,18 @@ var AcpAdapter = class extends LlmAdapter {
 	}
 	sync() {
 		const profiles = this.profiles();
-		for (const [route, entry] of this.agents) {
+		for (const [route, pool] of this.routes) {
 			const profile = profiles.get(route);
-			if (profile !== void 0 && spawnFacts(profile) === entry.facts) continue;
-			entry.process.dispose();
-			this.agents.delete(route);
+			if (profile !== void 0 && pool.mode === profile.processMode && pool.facts === spawnFacts(profile)) continue;
+			this.disposePool(pool);
+			this.routes.delete(route);
 			this.dropBindings(route);
 		}
 	}
 	dispose() {
-		for (const entry of this.agents.values()) entry.process.dispose();
-		this.agents.clear();
+		for (const pool of this.routes.values()) this.disposePool(pool);
+		this.routes.clear();
 		this.bindings.clear();
-		this.turns.clear();
 	}
 	providerInfo(provider) {
 		return {
@@ -11129,7 +11237,7 @@ var AcpAdapter = class extends LlmAdapter {
 	async advertisedModels(provider, signal) {
 		const profile = this.profiles().get(provider);
 		if (profile === void 0) throw new LlmError(`${PLUGIN_ID}: no ACP agent is configured for provider "${provider}"`, "PROVIDER_NOT_FOUND");
-		return this.agent(provider, profile).discoverModels(profile.cwd ?? homedir(), signal);
+		return this.primaryProcess(provider, profile).discoverModels(profile.cwd ?? homedir(), signal);
 	}
 	/**
 	* Exact-model metadata. Capabilities come from the agent itself: accepted input from the
@@ -11142,7 +11250,7 @@ var AcpAdapter = class extends LlmAdapter {
 		const profile = this.profiles().get(provider);
 		await this.learnCapabilities(provider, signal);
 		if (profile?.discoverModels === true) await this.learnModel(provider, profile, model, signal);
-		const process = this.agents.get(provider)?.process;
+		const process = this.metadataProcess(provider);
 		const configured = profile?.models.find((entry) => entry.id === model);
 		const advertised = process?.advertisedModels?.find((entry) => entry.id === model);
 		const agentModel = model === "default" ? process?.defaultModel : model;
@@ -11170,8 +11278,8 @@ var AcpAdapter = class extends LlmAdapter {
 	*/
 	async learnModel(provider, profile, model, signal) {
 		try {
-			if (this.agents.get(provider)?.process.advertisedModels === void 0) await this.advertisedModels(provider, signal);
-			await this.agent(provider, profile).learnEfforts(model, profile.cwd ?? homedir(), signal);
+			if (this.routes.get(provider)?.primary?.advertisedModels === void 0) await this.advertisedModels(provider, signal);
+			await this.primaryProcess(provider, profile).learnEfforts(model, profile.cwd ?? homedir(), signal);
 		} catch (error) {
 			this.host.logger.warn(`${PLUGIN_ID}: probing ACP agent "${provider}" for model metadata failed`, error);
 		}
@@ -11192,8 +11300,12 @@ var AcpAdapter = class extends LlmAdapter {
 	}
 	/** The running agent's handshake answer, else the one it gave for these spawn facts before. */
 	promptCapabilitiesOf(provider) {
-		const live = this.agents.get(provider)?.process.promptCapabilities;
+		const pool = this.routes.get(provider);
+		const live = pool?.primary?.promptCapabilities;
 		if (live !== void 0) return live;
+		if (pool !== void 0) {
+			for (const process of pool.sessions.values()) if (process.promptCapabilities !== void 0) return process.promptCapabilities;
+		}
 		const profile = this.profiles().get(provider);
 		return profile === void 0 ? void 0 : this.capabilities.get(provider, spawnFacts(profile));
 	}
@@ -11206,7 +11318,7 @@ var AcpAdapter = class extends LlmAdapter {
 		const profile = this.profiles().get(provider);
 		if (profile === void 0 || (profile.imageInput ?? "auto") !== "auto" || this.host.readImage === void 0) return;
 		if (this.promptCapabilitiesOf(provider) !== void 0) return;
-		await this.agent(provider, profile).probeCapabilities(signal).catch((error) => {
+		await this.primaryProcess(provider, profile).probeCapabilities(signal).catch((error) => {
 			this.host.logger.warn(`${PLUGIN_ID}: asking ACP agent "${provider}" which content it accepts failed`, error);
 		});
 	}
@@ -11266,128 +11378,173 @@ var AcpAdapter = class extends LlmAdapter {
 			};
 			return;
 		}
-		const agent = this.agent(route, profile);
 		const purpose = Reflect.get(options, "purpose");
 		const dshSessionId = options.sessionId;
 		const ephemeral = dshSessionId === void 0 || purpose !== void 0;
+		const perSession = profile.processMode === "per-session";
+		const pool = this.pool(route, profile);
 		const key = `${route}\u0000${dshSessionId ?? ""}`;
 		const cwd = this.cwdOf(dshSessionId, profile);
 		const conversation = conversationOf(options);
 		const system = profile.systemPrompt === "forward" ? systemText(options) : void 0;
 		const effort = options.reasoningEffort;
+		let agent;
+		let createdFreshChat = false;
+		let committed = false;
 		let images = {
 			read: /* @__PURE__ */ new Map(),
 			wanted: /* @__PURE__ */ new Map()
 		};
 		let binding = ephemeral ? void 0 : this.bindings.get(key);
-		let reused = binding !== void 0 && binding.session.generation === agent.generation && binding.cwd === cwd && binding.model === options.model;
-		const consumedBefore = reused ? binding.consumed : [];
-		let prompt = reused ? incrementalPrompt(conversation, consumedBefore, route, images) : void 0;
-		if (prompt === void 0 || binding === void 0) {
-			reused = false;
-			if (binding !== void 0) agent.closeSession(binding.session);
-			const session = await agent.newSession(cwd, signal);
-			await agent.selectModel(session, options.model, signal);
-			binding = {
-				session,
-				cwd,
-				model: options.model,
-				consumed: [],
-				usage: void 0
-			};
-			images = {
-				read: /* @__PURE__ */ new Map(),
-				wanted: /* @__PURE__ */ new Map()
-			};
-			prompt = fullPrompt(conversation, system, images);
+		let reused = false;
+		let consumedBefore = [];
+		let prompt;
+		if (perSession && ephemeral) {
+			agent = this.createProcess(route, profile, pool.facts);
+			pool.ephemeral.add(agent);
+		} else if (perSession) {
+			const existing = pool.sessions.get(dshSessionId);
+			if (existing !== void 0 && binding !== void 0 && binding.session.generation === existing.generation && binding.cwd === cwd && binding.model === options.model) {
+				consumedBefore = binding.consumed;
+				prompt = incrementalPrompt(conversation, consumedBefore, route, images);
+				reused = prompt !== void 0;
+			}
+			if (reused) agent = existing;
+			else {
+				existing?.dispose();
+				this.bindings.delete(key);
+				binding = void 0;
+				agent = this.createProcess(route, profile, pool.facts);
+				pool.sessions.set(dshSessionId, agent);
+				createdFreshChat = true;
+			}
+		} else {
+			agent = this.primaryProcess(route, profile);
+			reused = binding !== void 0 && binding.session.generation === agent.generation && binding.cwd === cwd && binding.model === options.model;
+			consumedBefore = reused ? binding.consumed : [];
+			prompt = reused ? incrementalPrompt(conversation, consumedBefore, route, images) : void 0;
+			if (prompt === void 0) reused = false;
 		}
-		const wantedEffort = effort ?? binding.session.efforts?.initial;
-		if (wantedEffort !== void 0) await agent.selectEffort(binding.session, wantedEffort, signal);
-		if (images.wanted.size > 0 && agent.supportsImages) {
-			images = {
-				read: await this.readImages(images.wanted, signal),
-				wanted: /* @__PURE__ */ new Map()
+		try {
+			if (!reused || binding === void 0 || prompt === void 0) {
+				reused = false;
+				if (!perSession && binding !== void 0) agent.closeSession(binding.session);
+				const session = await agent.newSession(cwd, signal);
+				await agent.selectModel(session, options.model, signal);
+				binding = {
+					session,
+					cwd,
+					model: options.model,
+					consumed: [],
+					usage: void 0
+				};
+				images = {
+					read: /* @__PURE__ */ new Map(),
+					wanted: /* @__PURE__ */ new Map()
+				};
+				prompt = fullPrompt(conversation, system, images);
+			}
+			const wantedEffort = effort ?? binding.session.efforts?.initial;
+			if (wantedEffort !== void 0) await agent.selectEffort(binding.session, wantedEffort, signal);
+			if (images.wanted.size > 0 && agent.supportsImages) {
+				images = {
+					read: await this.readImages(images.wanted, signal),
+					wanted: /* @__PURE__ */ new Map()
+				};
+				prompt = reused ? incrementalPrompt(conversation, consumedBefore, route, images) ?? prompt : fullPrompt(conversation, system, images);
+			}
+			if (!ephemeral) {
+				if (this.routes.get(route) !== pool || perSession && pool.sessions.get(dshSessionId) !== agent) throw new LlmError(`${PLUGIN_ID}: ACP agent "${route}" restarted during the request`, "TRANSPORT");
+				this.bindings.set(key, binding);
+				committed = true;
+			}
+			binding.consumed = consumedIds(conversation);
+			const session = binding.session;
+			const processTurns = this.turns.get(agent);
+			const translator = new ChunkTranslator(profile.showToolCalls);
+			const queue = [];
+			let outcome;
+			let wake;
+			const notify = () => {
+				wake?.();
+				wake = void 0;
 			};
-			prompt = reused ? incrementalPrompt(conversation, consumedBefore, route, images) ?? prompt : fullPrompt(conversation, system, images);
-		}
-		if (!ephemeral) this.bindings.set(key, binding);
-		binding.consumed = consumedIds(conversation);
-		const session = binding.session;
-		const translator = new ChunkTranslator(profile.showToolCalls);
-		const queue = [];
-		let outcome;
-		let wake;
-		const notify = () => {
-			wake?.();
-			wake = void 0;
-		};
-		const settle = (next) => {
-			outcome ??= next;
-			notify();
-		};
-		const facts = {
-			permissions: {
-				dshSessionId,
-				signal,
-				tools: /* @__PURE__ */ new Map()
-			},
-			usage: void 0,
-			cancelRequested: false
-		};
-		let idleTimer;
-		const armIdle = () => {
-			if (profile.idleTimeoutMs <= 0) return;
-			clearTimeout(idleTimer);
-			idleTimer = setTimeout(() => {
+			const settle = (next) => {
+				outcome ??= next;
+				notify();
+			};
+			const facts = {
+				permissions: {
+					dshSessionId,
+					signal,
+					tools: /* @__PURE__ */ new Map()
+				},
+				usage: void 0,
+				cancelRequested: false
+			};
+			let idleTimer;
+			const armIdle = () => {
+				if (profile.idleTimeoutMs <= 0) return;
+				clearTimeout(idleTimer);
+				idleTimer = setTimeout(() => {
+					facts.cancelRequested = true;
+					agent.cancel(session);
+					settle({ kind: "timeout" });
+				}, profile.idleTimeoutMs);
+			};
+			let cancelTimer;
+			const onAbort = () => {
 				facts.cancelRequested = true;
 				agent.cancel(session);
-				settle({ kind: "timeout" });
-			}, profile.idleTimeoutMs);
-		};
-		let cancelTimer;
-		const onAbort = () => {
-			facts.cancelRequested = true;
-			agent.cancel(session);
-			cancelTimer = setTimeout(() => settle({ kind: "aborted" }), CANCEL_GRACE_MS);
-		};
-		this.turns.set(session.sessionId, facts.permissions);
-		signal?.addEventListener("abort", onAbort, { once: true });
-		armIdle();
-		const model = binding.model;
-		agent.prompt(session, prompt, (update) => {
+				cancelTimer = setTimeout(() => settle({ kind: "aborted" }), CANCEL_GRACE_MS);
+			};
+			processTurns?.set(session.sessionId, facts.permissions);
+			signal?.addEventListener("abort", onAbort, { once: true });
 			armIdle();
-			noteToolCall(facts.permissions.tools, update);
-			if (update.sessionUpdate === "usage_update") {
-				if (update.size > 0) this.contextWindows.set(route, model, update.size);
-				const call = metaUsage(update._meta);
-				if (call !== void 0) facts.usage = addUsage(facts.usage, call);
-			} else if (update.sessionUpdate === "config_option_update") applyConfigOptions(session, update.configOptions);
-			queue.push(...translator.push(update));
-			notify();
-		}).then((response) => settle({
-			kind: "response",
-			response
-		}), (error) => settle({
-			kind: "error",
-			error
-		}));
-		try {
-			while (true) {
-				while (queue.length > 0) yield queue.shift();
-				if (outcome !== void 0) break;
-				await new Promise((resolve) => {
-					wake = resolve;
-				});
+			const model = binding.model;
+			agent.prompt(session, prompt, (update) => {
+				armIdle();
+				noteToolCall(facts.permissions.tools, update);
+				if (update.sessionUpdate === "usage_update") {
+					if (update.size > 0) this.contextWindows.set(route, model, update.size);
+					const call = metaUsage(update._meta);
+					if (call !== void 0) facts.usage = addUsage(facts.usage, call);
+				} else if (update.sessionUpdate === "config_option_update") applyConfigOptions(session, update.configOptions);
+				queue.push(...translator.push(update));
+				notify();
+			}).then((response) => settle({
+				kind: "response",
+				response
+			}), (error) => settle({
+				kind: "error",
+				error
+			}));
+			try {
+				while (true) {
+					while (queue.length > 0) yield queue.shift();
+					if (outcome !== void 0) break;
+					await new Promise((resolve) => {
+						wake = resolve;
+					});
+				}
+				yield* translator.close();
+				yield* this.finish(outcome, translator, binding, ephemeral, signal, facts);
+			} finally {
+				clearTimeout(idleTimer);
+				clearTimeout(cancelTimer);
+				signal?.removeEventListener("abort", onAbort);
+				if (processTurns?.get(session.sessionId) === facts.permissions) processTurns.delete(session.sessionId);
+				if (outcome === void 0) agent.cancel(session);
+				if (ephemeral && !perSession) agent.closeSession(session);
 			}
-			yield* translator.close();
-			yield* this.finish(outcome, translator, binding, ephemeral, signal, facts);
 		} finally {
-			clearTimeout(idleTimer);
-			clearTimeout(cancelTimer);
-			signal?.removeEventListener("abort", onAbort);
-			this.turns.delete(session.sessionId);
-			if (outcome === void 0) agent.cancel(session);
-			if (ephemeral) agent.closeSession(session);
+			if (perSession && ephemeral) {
+				pool.ephemeral.delete(agent);
+				agent.dispose();
+			} else if (createdFreshChat && !committed) {
+				if (pool.sessions.get(dshSessionId) === agent) pool.sessions.delete(dshSessionId);
+				agent.dispose();
+			}
 		}
 	}
 	*finish(outcome, translator, binding, ephemeral, signal, facts) {
@@ -11500,21 +11657,52 @@ var AcpAdapter = class extends LlmAdapter {
 			}
 		};
 	}
-	agent(route, profile) {
-		const existing = this.agents.get(route);
-		if (existing !== void 0) return existing.process;
+	pool(route, profile) {
+		const existing = this.routes.get(route);
+		if (existing !== void 0) return existing;
+		const created = {
+			mode: profile.processMode,
+			facts: spawnFacts(profile),
+			primary: void 0,
+			sessions: /* @__PURE__ */ new Map(),
+			ephemeral: /* @__PURE__ */ new Set()
+		};
+		this.routes.set(route, created);
+		return created;
+	}
+	primaryProcess(route, profile) {
+		const pool = this.pool(route, profile);
+		pool.primary ??= this.createProcess(route, profile, pool.facts);
+		return pool.primary;
+	}
+	metadataProcess(provider) {
+		const pool = this.routes.get(provider);
+		if (pool === void 0) return void 0;
+		if (pool.primary !== void 0) return pool.primary;
+		for (const process of pool.sessions.values()) if (process.advertisedModels !== void 0 || process.defaultModel !== void 0) return process;
+	}
+	createProcess(route, profile, facts) {
+		const turns = /* @__PURE__ */ new Map();
 		const process = new AcpAgentProcess({
 			route,
 			profile: () => this.profiles().get(route) ?? profile,
 			logger: this.host.logger,
-			onCapabilities: (capabilities) => this.capabilities.set(route, this.agents.get(route)?.facts ?? spawnFacts(profile), capabilities),
-			onPermission: (sessionId, request) => decidePermission(this.host, route, (this.profiles().get(route) ?? profile).permission, this.turns.get(sessionId), request)
+			onCapabilities: (capabilities) => {
+				const current = this.profiles().get(route);
+				if (current !== void 0 && spawnFacts(current) === facts) this.capabilities.set(route, facts, capabilities);
+			},
+			onPermission: (sessionId, request) => decidePermission(this.host, route, (this.profiles().get(route) ?? profile).permission, turns.get(sessionId), request)
 		});
-		this.agents.set(route, {
-			process,
-			facts: spawnFacts(profile)
-		});
+		this.turns.set(process, turns);
 		return process;
+	}
+	disposePool(pool) {
+		pool.primary?.dispose();
+		pool.primary = void 0;
+		for (const process of pool.sessions.values()) process.dispose();
+		pool.sessions.clear();
+		for (const process of pool.ephemeral) process.dispose();
+		pool.ephemeral.clear();
 	}
 	cwdOf(dshSessionId, profile) {
 		return (dshSessionId === void 0 ? void 0 : this.host.agentOf(dshSessionId)?.session.header.cwd) ?? profile.cwd ?? homedir();

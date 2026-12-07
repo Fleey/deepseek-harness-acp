@@ -108,6 +108,18 @@ describe('agent settings projection', () => {
     expect(mergeDiscovered([{ id: 'sonnet', name: 'Mine' }], [{ id: 'sonnet', name: 'Sonnet' }, { id: 'opus', name: 'Opus' }, { id: 'haiku', name: 'haiku' }]))
       .toEqual([{ id: 'sonnet', name: 'Mine' }, { id: 'opus', name: 'Opus' }, { id: 'haiku' }])
   })
+
+  it('round-trips processMode and omits the shared default on save', () => {
+    const form = section({ agents: { codebuddy: { command: 'codebuddy', args: ['--acp'], processMode: 'per-session' } } })
+    const rows = rowsOf(form)
+    expect(rows[0]!.profile.processMode).toBe('per-session')
+    const draft = draftOf(rows[0]!)
+    expect(draft.processMode).toBe('per-session')
+    const kept = validateDraft(draft, rows)
+    expect(kept.ok && kept.profile).toMatchObject({ command: 'codebuddy', args: ['--acp'], processMode: 'per-session' })
+    const reset = validateDraft({ ...draft, processMode: 'shared' }, rows)
+    expect(reset.ok && 'processMode' in reset.profile).toBe(false)
+  })
 })
 
 describe('agent settings service', () => {

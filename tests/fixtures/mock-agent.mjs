@@ -1,6 +1,10 @@
+import { appendFileSync } from 'node:fs'
 import { Readable, Writable } from 'node:stream'
 import process from 'node:process'
 import * as acp from '@agentclientprotocol/sdk'
+
+if (process.env.MOCK_PID_FILE)
+  appendFileSync(process.env.MOCK_PID_FILE, `${process.pid}\n`)
 
 const MODELS = [
   { value: 'mock-fast', name: 'Mock Fast' },
@@ -15,6 +19,10 @@ const requireAuth = process.env.MOCK_REQUIRE_AUTH === '1'
 // CodeBuddy states each model's window in `models[]._meta` and starts new sessions on the
 // model last picked in this process.
 const likeCodeBuddy = process.env.MOCK_LIKE_CODEBUDDY === '1'
+// CodeBuddy's ACP stdio host allows only one active session per connection; a second
+// `session/new` breaks or replaces the connection.
+const singleSession = process.env.MOCK_SINGLE_SESSION === '1'
+const initDelayMs = Number(process.env.MOCK_INIT_DELAY_MS ?? '0')
 let lastModel = 'mock-fast'
 let authenticated = false
 let counter = 0
@@ -58,6 +66,23 @@ async function prompt(params, client) {
       await sleep(30)
     }
     return { stopReason: 'cancelled' }
+  }
+
+  if (text.includes('inspect')) {
+    if (text.includes('inspect-wait'))
+      await sleep(120)
+    const info = {
+      pid: process.pid,
+      sessionId: params.sessionId,
+      turn: session.turn,
+      model: session.model,
+      args: process.argv.slice(2),
+      serverPort: process.env.SERVER__PORT ?? null,
+      serverHost: process.env.SERVER__HOST ?? null,
+      text,
+    }
+    await update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(info) } })
+    return { stopReason: 'end_turn', usage: { ...session.usage } }
   }
 
   if (text.includes('edit')) {
@@ -127,12 +152,16 @@ async function prompt(params, client) {
 }
 
 acp.agent({ name: 'mock-agent' })
-  .onRequest('initialize', () => ({
-    protocolVersion: acp.PROTOCOL_VERSION,
-    agentCapabilities: { loadSession: false, promptCapabilities: { image: process.env.MOCK_NO_IMAGES !== '1' } },
-    agentInfo: { name: 'mock-agent', version: '1.0.0' },
-    authMethods: requireAuth ? [{ id: 'token', name: 'Token' }] : [],
-  }))
+  .onRequest('initialize', async () => {
+    if (initDelayMs > 0)
+      await sleep(initDelayMs)
+    return {
+      protocolVersion: acp.PROTOCOL_VERSION,
+      agentCapabilities: { loadSession: false, promptCapabilities: { image: process.env.MOCK_NO_IMAGES !== '1' } },
+      agentInfo: { name: 'mock-agent', version: '1.0.0' },
+      authMethods: requireAuth ? [{ id: 'token', name: 'Token' }] : [],
+    }
+  })
   .onRequest('authenticate', ({ params }) => {
     if (params.methodId !== 'token')
       throw new acp.RequestError(-32602, `unknown auth method ${params.methodId}`)
@@ -142,6 +171,8 @@ acp.agent({ name: 'mock-agent' })
   .onRequest('session/new', ({ params }) => {
     if (requireAuth && !authenticated)
       throw acp.RequestError.authRequired()
+    if (singleSession && counter >= 1)
+      throw new acp.RequestError(-32603, 'Internal error')
     const sessionId = `s${++counter}`
     sessions.set(sessionId, {
       model: likeCodeBuddy ? lastModel : 'mock-fast',

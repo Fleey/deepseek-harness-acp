@@ -17,7 +17,8 @@ DeepSeek Harness 桌面插件：用 ACP（[Agent Client Protocol](https://agentc
 
 ## 工作方式
 
-- 每个配置项是一个 provider 路由，插件按需拉起该 Agent 子进程（stdio JSON-RPC），进程常驻复用。
+- 每个配置项是一个 provider 路由，插件按需拉起该 Agent 子进程（stdio JSON-RPC），默认整条路由共享一个常驻进程；通过 `npx` 等包装命令启动时会按独立进程组拉起并在回收时整棵进程树一起结束，避免孙进程残留。
+- 对于单连接仅支持一个活跃会话的 Agent（如 CodeBuddy / WorkBuddy，`@tencent-ai/codebuddy-code --acp`），可将 `processMode` 设为 `per-session`：每个 dsh 对话会话独占一个子进程并随 binding 复用（重建会话时改起新进程），标题生成等临时请求单独起进程并在该轮结束后立即销毁，模型与元数据探测共用一个独立的探测进程；同时启动时会自动剥离 `--port` 参数以及 `SERVER__PORT`、`SERVER__HOST` 环境变量，避免多进程并存时固定端口冲突（`EADDRINUSE`）。
 - 每个 dsh 会话对应一个 ACP 会话，后续轮次只发送新增的用户消息；历史对不上（切过模型、被压缩）时自动新建 ACP 会话，并把历史压平成 `<conversation_history>` 一次性带过去。Agent 收图时历史里的图片按原位置作为 `image` 块重发，不会被压成文本。
 - 模型列表来自 Agent 的 `configOptions`（`category: "model"`），兼容旧版 `models` + `session/set_model`；`default` 表示用 Agent 自己的默认模型。
 - 模型元数据来自 Agent 本身（需要时会先启动一次 Agent 探测，受 `discoverModels` 控制）：
@@ -69,7 +70,7 @@ link 模式下，插件会从本仓库的 `node_modules` 解析 `@deepseek-ai/ds
 
 插件带一个客户端设置页：设置 → **ACP Agents**（排在官方「模型」页之后），不用手写 YAML 就能添加、编辑、删除 Agent。
 
-- 表单字段：路由名、显示名、启动命令、参数（每行一个）、环境变量（每行一个 `KEY=VALUE`）、认证方法、权限策略、图片输入、模型列表。表单不展示的字段（`cwd`、`systemPrompt`、超时等）保存时原样保留。
+- 表单字段：路由名、显示名、启动命令、参数（每行一个）、环境变量（每行一个 `KEY=VALUE`）、认证方法、权限策略、图片输入、进程模式、模型列表。表单不展示的字段（`cwd`、`systemPrompt`、超时等）保存时原样保留。
 - **导入 JSON**：粘贴其他 ACP 客户端的配置一次导入多个 Agent，支持 Zed 的 `agent_servers`（也认 `agentServers`）、本插件自己的 `agents` 段，或直接的 `{ "名称": { "command", "args", "env" } }` 映射，其他键（如 `default_mcp_settings`）忽略。名称转成路由名（`CodeBuddy Code` → `codebuddy-code`，没有字母数字的名称用 `agent`，重名加 `-2`），原名作为显示名。先预览：每项标「新增」或「覆盖」，缺 `command`、`args` 不是字符串数组、`env` 不是字符串映射的条目列为跳过。每项前有复选框（默认全选，可一键全选/全不选），只导入勾选的。覆盖已有路由时只替换显示名、命令、参数和环境变量，权限、认证方法、模型等设置保留。勾选的条目一次原子写入。没带 `PATH` 的条目（如 `codebuddy`、`traecli`）用的是桌面端自己的 `PATH`，从 Dock 启动时可能找不到命令，必要时改成绝对路径或在 env 里补 `PATH`。
 - **发现模型**：按已保存的命令启动 Agent，读取它公布的模型并追加到列表（已有的行不动）。发现请求只能带路由名、带不了命令行，所以新 Agent 要先保存；编辑中未保存的命令修改也不会参与发现。发现结果不受 `models`、`discoverModels` 影响，总是 Agent 自己公布的列表。
 - 保存经 `ctx.configForms.get('dsh-tauri-acp')` 原子写入本插件条目的配置（带 revision 防覆盖），落到档案的 `cordis.patch.yml`。`agents` 字段声明为 `.volatile()`：DSH 0.2 的设置服务只把 volatile 字段做成可编辑表单（没有它设置页不会出现），并在原处提交修改、触发 `loader/volatile-update`，宿主据此重新注册路由，不重启插件，下一次请求即生效。改名会先删旧路由再写新路由。写入被拒（例如别处同时改过）时会重新读取并提示。
@@ -112,6 +113,7 @@ link 模式下，插件会从本仓库的 `node_modules` 解析 `@deepseek-ai/ds
 | `discoverModels` | `true` | 未声明模型时，启动 Agent 读取它公布的模型列表；也允许插件在探测会话里切换模型来读各模型的推理等级 |
 | `permission` | `ask` | `ask` 走 dsh 审批框（无审批服务时降级为 `read-only`）；`allow` 全部允许；`read-only` 只允许 read/search/think/fetch；`reject` 全部拒绝 |
 | `imageInput` | `auto` | `auto` 按 Agent 在 ACP 握手里公布的 `promptCapabilities.image` 判断；`force` 不管公布什么都开（Agent 漏报时用）；`off` 一律按文本占位。没挂附件服务时三者都是纯文本 |
+| `processMode` | `shared` | `shared` 整条路由共享一个 Agent 进程；`per-session` 按会话隔离进程（每个 dsh 会话独立进程、临时请求用完即毁、元数据探测共用独立探测进程，并自动剥离 `--port` 与 `SERVER__PORT`/`SERVER__HOST`），适用于 CodeBuddy / WorkBuddy 等单连接仅支持一个会话的 Agent |
 | `systemPrompt` | `drop` | `forward` 会把 dsh 系统提示词包在 `<system_instructions>` 里发给 Agent。dsh 提示词描述的是 dsh 自己的工具，一般不建议转发 |
 | `showToolCalls` | `true` | 把 Agent 的工具调用和计划显示在推理块里 |
 | `contextWindow` | `200000` | 上报给 dsh 的上下文窗口（用于压缩策略）；Agent 通过 `usage_update` 报告过大小、在模型列表里写明了窗口、或模型带 `1m` 标记时以那个值为准 |

@@ -6,5 +6,5 @@ export const inject = ['llm']
 
 export { apply } from './host/apply.ts'
 export { Config } from './host/config/schema.ts'
-export type { AcpAgentProfile, AcpModelProfile, PermissionPolicy, SystemPromptMode } from './shared/types.ts'
+export type { AcpAgentProfile, AcpModelProfile, ImageInputMode, PermissionPolicy, ProcessMode, SystemPromptMode } from './shared/types.ts'
 export { AcpAdapter } from './host/service/acp-adapter.ts'
