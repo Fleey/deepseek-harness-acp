@@ -10,6 +10,14 @@ export type SystemPromptMode = 'drop' | 'forward'
  */
 export type ImageInputMode = 'auto' | 'force' | 'off'
 
+/**
+ * How subprocesses are scoped for a route. `shared` keeps one process for every session on
+ * the route; `per-session` isolates each dsh chat session, each ephemeral turn (disposed
+ * right after it finishes), and metadata probing into separate processes, for agents whose
+ * stdio host allows only one active ACP session per connection (such as CodeBuddy / WorkBuddy).
+ */
+export type ProcessMode = 'shared' | 'per-session'
+
 export interface AcpModelProfile {
   id: string
   name?: string
@@ -28,6 +36,7 @@ export interface AcpAgentProfile {
   discoverModels: boolean
   permission: PermissionPolicy
   imageInput: ImageInputMode
+  processMode: ProcessMode
   systemPrompt: SystemPromptMode
   showToolCalls: boolean
   contextWindow: number

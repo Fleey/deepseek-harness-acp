@@ -72,6 +72,12 @@ interface LiveAgent {
   generation: number
 }
 
+interface PendingAgent {
+  child: ChildProcess
+  connection: ClientConnection
+  generation: number
+}
+
 interface LegacyModels {
   currentModelId?: string
   availableModels?: Array<{ modelId: string, name?: string, description?: string | null, _meta?: Record<string, unknown> | null }>
@@ -89,6 +95,90 @@ interface AgentDefaults {
 const AUTH_REQUIRED_CODE = -32000
 
 const STDERR_TAIL_BYTES = 4096
+
+const KILL_GRACE_MS = 3_000
+
+const STRIPPED_ENV_KEYS = new Set(['SERVER__PORT', 'SERVER__HOST'])
+
+/**
+ * Drop fixed-port flags (`--port <n>` / `--port=<n>`) when running multiple stdio processes
+ * for one route in `per-session` mode so concurrent agents do not collide with `EADDRINUSE`.
+ */
+export function stripPortArgs(args: readonly string[]): string[] {
+  const result: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    if (arg === '--port') {
+      const next = args[i + 1]
+      if (next !== undefined && !next.startsWith('-'))
+        i += 1
+      continue
+    }
+    if (arg.startsWith('--port='))
+      continue
+    result.push(arg)
+  }
+  return result
+}
+
+/** Drop fixed listener env vars (`SERVER__PORT` / `SERVER__HOST`) for `per-session` stdio spawns. */
+export function stripServerEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const result: NodeJS.ProcessEnv = {}
+  for (const [key, value] of Object.entries(env)) {
+    if (STRIPPED_ENV_KEYS.has(key.toUpperCase()))
+      continue
+    result[key] = value
+  }
+  return result
+}
+
+/** Signal the spawned process group (POSIX) or process tree (Windows) so wrappers like `npx` leave no orphans. */
+function signalTree(child: ChildProcess, signal: NodeJS.Signals): void {
+  const pid = child.pid
+  if (pid === undefined)
+    return
+  if (process.platform === 'win32') {
+    if (child.exitCode === null && child.signalCode === null) {
+      const killer = spawn('taskkill', ['/pid', String(pid), '/t', '/f'], { stdio: 'ignore', windowsHide: true })
+      killer.once('error', () => {
+        try {
+          child.kill(signal)
+        }
+        catch {}
+      })
+    }
+    return
+  }
+  try {
+    process.kill(-pid, signal)
+  }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH' && child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill(signal)
+      }
+      catch {}
+    }
+  }
+}
+
+function terminateTree(child: ChildProcess, force = false): void {
+  if (child.pid === undefined)
+    return
+  if (force) {
+    signalTree(child, 'SIGKILL')
+    return
+  }
+  signalTree(child, 'SIGTERM')
+  if (process.platform === 'win32' || child.exitCode !== null || child.signalCode !== null)
+    return
+  const timer = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null)
+      signalTree(child, 'SIGKILL')
+  }, KILL_GRACE_MS)
+  timer.unref()
+  child.once('exit', () => clearTimeout(timer))
+}
 
 function selectOption(options: readonly SessionConfigOption[] | null | undefined, category: string): { id: string, current: string, available: AcpAdvertisedModel[] } | undefined {
   const option = options?.find(item => item.category === category && item.type === 'select')
@@ -179,6 +269,7 @@ function abortError(): LlmError {
 
 export class AcpAgentProcess {
   private live: LiveAgent | undefined
+  private pending: PendingAgent | undefined
   private starting: Promise<LiveAgent> | undefined
   private generationCounter = 0
   private disposed = false
@@ -416,15 +507,21 @@ export class AcpAgentProcess {
 
   private teardown(): void {
     const live = this.live
+    const pending = this.pending
     this.live = undefined
+    this.pending = undefined
     this.starting = undefined
     this.listeners.clear()
-    if (live === undefined)
-      return
-    live.connection.close()
-    live.child.stdin?.end()
-    if (live.child.exitCode === null && live.child.signalCode === null)
-      live.child.kill('SIGTERM')
+    if (pending !== undefined) {
+      pending.connection.close()
+      pending.child.stdin?.end()
+      terminateTree(pending.child, true)
+    }
+    if (live !== undefined) {
+      live.connection.close()
+      live.child.stdin?.end()
+      terminateTree(live.child)
+    }
   }
 
   private agentModel(model: string): string | undefined {
@@ -469,24 +566,32 @@ export class AcpAgentProcess {
   private ensure(signal?: AbortSignal): Promise<LiveAgent> {
     if (this.disposed)
       return Promise.reject(new LlmError(`${PLUGIN_ID}: ACP agent "${this.options.route}" was disposed`, 'TRANSPORT'))
+    if (signal?.aborted)
+      return Promise.reject(abortError())
     if (this.live !== undefined)
       return Promise.resolve(this.live)
-    this.starting ??= this.start().finally(() => {
-      this.starting = undefined
+    const starting = this.starting ??= this.start().finally(() => {
+      if (this.starting === starting)
+        this.starting = undefined
     })
-    return this.withAbort(this.starting, signal)
+    return this.withAbort(starting, signal)
   }
 
   private async start(): Promise<LiveAgent> {
     const profile = this.options.profile()
     const generation = ++this.generationCounter
     this.stderrTail = ''
-    const child = spawn(profile.command, profile.args, {
+    const perSession = profile.processMode === 'per-session'
+    const args = perSession ? stripPortArgs(profile.args) : profile.args
+    const mergedEnv: NodeJS.ProcessEnv = { ...process.env, ...profile.env }
+    const env = perSession ? stripServerEnv(mergedEnv) : mergedEnv
+    const child = spawn(profile.command, args, {
       cwd: profile.cwd ?? homedir(),
-      env: { ...process.env, ...profile.env },
+      env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       shell: process.platform === 'win32',
+      detached: process.platform !== 'win32',
     })
     child.stderr?.setEncoding('utf8')
     child.stderr?.on('data', (chunk: string) => {
@@ -508,6 +613,8 @@ export class AcpAgentProcess {
       Writable.toWeb(child.stdin!) as WritableStream<Uint8Array>,
       Readable.toWeb(child.stdout!) as ReadableStream<Uint8Array>,
     ))
+    const pending: PendingAgent = { child, connection, generation }
+    this.pending = pending
 
     let timer: NodeJS.Timeout | undefined
     const timeout = new Promise<never>((_, reject) => {
@@ -519,20 +626,27 @@ export class AcpAgentProcess {
         connection.agent.request(methods.agent.initialize, {
           protocolVersion: PROTOCOL_VERSION,
           clientCapabilities: {},
-          clientInfo: { name: PLUGIN_ID, version: '0.2.2' },
+          clientInfo: { name: PLUGIN_ID, version: '0.2.3' },
         }),
         exited,
         timeout,
       ])
     }
     catch (error) {
+      if (this.pending === pending)
+        this.pending = undefined
       connection.close()
-      if (child.exitCode === null)
-        child.kill('SIGKILL')
+      terminateTree(child, true)
       throw error instanceof LlmError ? error : this.startError(`initialize failed: ${describeError(error)}`, error)
     }
     finally {
       clearTimeout(timer)
+    }
+
+    if (this.disposed || this.pending !== pending) {
+      connection.close()
+      terminateTree(child, true)
+      throw new LlmError(`${PLUGIN_ID}: ACP agent "${this.options.route}" was disposed`, 'TRANSPORT')
     }
 
     if (profile.authMethod !== undefined) {
@@ -540,9 +654,13 @@ export class AcpAgentProcess {
         await Promise.race([connection.agent.request(methods.agent.authenticate, { methodId: profile.authMethod }), exited])
       }
       catch (error) {
+        const cancelled = this.disposed || this.pending !== pending
+        if (this.pending === pending)
+          this.pending = undefined
         connection.close()
-        if (child.exitCode === null)
-          child.kill('SIGKILL')
+        terminateTree(child, true)
+        if (cancelled)
+          throw new LlmError(`${PLUGIN_ID}: ACP agent "${this.options.route}" was disposed`, 'TRANSPORT')
         const available = (init.authMethods ?? []).map(method => method.id).join(', ')
         throw new LlmError(
           `${PLUGIN_ID}: ACP agent "${this.options.route}" rejected authMethod "${profile.authMethod}"${available.length > 0 ? ` (available: ${available})` : ''}: ${describeError(error)}${this.stderrSuffix()}`,
@@ -552,6 +670,13 @@ export class AcpAgentProcess {
       }
     }
 
+    if (this.disposed || this.pending !== pending) {
+      connection.close()
+      terminateTree(child, true)
+      throw new LlmError(`${PLUGIN_ID}: ACP agent "${this.options.route}" was disposed`, 'TRANSPORT')
+    }
+    this.pending = undefined
+
     const live: LiveAgent = { child, connection, init, generation }
     child.removeAllListeners('exit')
     child.once('exit', (code, sig) => {
@@ -560,6 +685,7 @@ export class AcpAgentProcess {
         this.live = undefined
         this.listeners.clear()
         connection.close()
+        signalTree(child, 'SIGTERM')
       }
     })
     this.live = live

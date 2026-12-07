@@ -2,9 +2,11 @@ import type { Translate } from '../src/client/locales/index.ts'
 import type { ConfigForm, ConfigFormSnapshot, SettingsPathOpView } from '../src/client/types/runtime.ts'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import { AgentEditorForm } from '../src/client/components/agent-editor-form.tsx'
 import { AgentImportView } from '../src/client/components/agent-import-view.tsx'
 import { AgentsSection } from '../src/client/components/agents-section.tsx'
 import { zh } from '../src/client/locales/index.ts'
+import { emptyDraft } from '../src/client/service/agents.utils.ts'
 
 /** Mirrors the real ConfigFormController: methods depend on `this`, as an unbound call would expose. */
 class FakeForm implements ConfigForm {
@@ -61,5 +63,26 @@ describe('agents settings section', () => {
     expect(html).toContain(zh.importTitle)
     expect(html).toContain('agent_servers')
     expect(html).toContain('导入 0 个 Agent')
+  })
+
+  it('renders the processMode selector in the agent editor form', () => {
+    const html = renderToStaticMarkup(
+      <AgentEditorForm
+        t={t}
+        draft={{ ...emptyDraft(), processMode: 'per-session' }}
+        routeLocked={false}
+        writable
+        busy={false}
+        discovering={false}
+        message={null}
+        onChange={() => {}}
+        onDiscover={() => {}}
+        onCancel={() => {}}
+        onSave={() => {}}
+      />,
+    )
+    expect(html).toContain(zh.processMode)
+    expect(html).toContain(zh.processModeShared)
+    expect(html).toContain(zh.processModePerSession)
   })
 })

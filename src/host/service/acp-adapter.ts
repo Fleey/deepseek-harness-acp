@@ -10,7 +10,7 @@ import type {
   StreamChunk,
   TokenUsage,
 } from '@deepseek-ai/dsh-llm'
-import type { AcpAgentProfile } from '../../shared/types.ts'
+import type { AcpAgentProfile, ProcessMode } from '../../shared/types.ts'
 import type { AdapterHost } from '../types/index.ts'
 import type { AcpAdvertisedModel, AcpSession } from './acp-agent.ts'
 import type { AcpPromptCapabilities } from './prompt-capabilities.ts'
@@ -33,6 +33,17 @@ interface Binding {
   model: string
   consumed: string[]
   usage: Usage | undefined
+}
+
+interface RoutePool {
+  mode: ProcessMode
+  facts: string
+  /** Shared process in `shared` mode; dedicated metadata-probe process in `per-session` mode. */
+  primary: AcpAgentProcess | undefined
+  /** `per-session` mode only: one isolated process per dsh chat session (`chat:<sessionId>`). */
+  sessions: Map<string, AcpAgentProcess>
+  /** `per-session` mode only: in-flight ephemeral processes, disposed right after their turn. */
+  ephemeral: Set<AcpAgentProcess>
 }
 
 const TEXT_ONLY: readonly ModelModality[] = ['text']
@@ -76,9 +87,9 @@ function failureOf(error: unknown): { code: string, message: string } {
 }
 
 export class AcpAdapter extends LlmAdapter {
-  private readonly agents = new Map<string, { process: AcpAgentProcess, facts: string }>()
+  private readonly routes = new Map<string, RoutePool>()
   private readonly bindings = new Map<string, Binding>()
-  private readonly turns = new Map<string, PermissionTurn>()
+  private readonly turns = new WeakMap<AcpAgentProcess, Map<string, PermissionTurn>>()
   private readonly retryPolicy: ResolvedRetryPolicy = resolveRetryPolicy(NO_RETRY, `${PLUGIN_ID}: retryPolicy`)
 
   constructor(
@@ -92,22 +103,21 @@ export class AcpAdapter extends LlmAdapter {
 
   sync(): void {
     const profiles = this.profiles()
-    for (const [route, entry] of this.agents) {
+    for (const [route, pool] of this.routes) {
       const profile = profiles.get(route)
-      if (profile !== undefined && spawnFacts(profile) === entry.facts)
+      if (profile !== undefined && pool.mode === profile.processMode && pool.facts === spawnFacts(profile))
         continue
-      entry.process.dispose()
-      this.agents.delete(route)
+      this.disposePool(pool)
+      this.routes.delete(route)
       this.dropBindings(route)
     }
   }
 
   dispose(): void {
-    for (const entry of this.agents.values())
-      entry.process.dispose()
-    this.agents.clear()
+    for (const pool of this.routes.values())
+      this.disposePool(pool)
+    this.routes.clear()
     this.bindings.clear()
-    this.turns.clear()
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -161,7 +171,7 @@ export class AcpAdapter extends LlmAdapter {
     const profile = this.profiles().get(provider)
     if (profile === undefined)
       throw new LlmError(`${PLUGIN_ID}: no ACP agent is configured for provider "${provider}"`, 'PROVIDER_NOT_FOUND')
-    return this.agent(provider, profile).discoverModels(profile.cwd ?? homedir(), signal)
+    return this.primaryProcess(provider, profile).discoverModels(profile.cwd ?? homedir(), signal)
   }
 
   /**
@@ -176,7 +186,7 @@ export class AcpAdapter extends LlmAdapter {
     await this.learnCapabilities(provider, signal)
     if (profile?.discoverModels === true)
       await this.learnModel(provider, profile, model, signal)
-    const process = this.agents.get(provider)?.process
+    const process = this.metadataProcess(provider)
     const configured = profile?.models.find(entry => entry.id === model)
     const advertised = process?.advertisedModels?.find(entry => entry.id === model)
     // "default" runs on whichever model the agent itself starts on.
@@ -219,9 +229,9 @@ export class AcpAdapter extends LlmAdapter {
    */
   private async learnModel(provider: string, profile: AcpAgentProfile, model: string, signal?: AbortSignal): Promise<void> {
     try {
-      if (this.agents.get(provider)?.process.advertisedModels === undefined)
+      if (this.routes.get(provider)?.primary?.advertisedModels === undefined)
         await this.advertisedModels(provider, signal)
-      await this.agent(provider, profile).learnEfforts(model, profile.cwd ?? homedir(), signal)
+      await this.primaryProcess(provider, profile).learnEfforts(model, profile.cwd ?? homedir(), signal)
     }
     catch (error) {
       this.host.logger.warn(`${PLUGIN_ID}: probing ACP agent "${provider}" for model metadata failed`, error)
@@ -249,9 +259,16 @@ export class AcpAdapter extends LlmAdapter {
 
   /** The running agent's handshake answer, else the one it gave for these spawn facts before. */
   private promptCapabilitiesOf(provider: string): AcpPromptCapabilities | undefined {
-    const live = this.agents.get(provider)?.process.promptCapabilities
+    const pool = this.routes.get(provider)
+    const live = pool?.primary?.promptCapabilities
     if (live !== undefined)
       return live
+    if (pool !== undefined) {
+      for (const process of pool.sessions.values()) {
+        if (process.promptCapabilities !== undefined)
+          return process.promptCapabilities
+      }
+    }
     const profile = this.profiles().get(provider)
     return profile === undefined ? undefined : this.capabilities.get(provider, spawnFacts(profile))
   }
@@ -267,7 +284,7 @@ export class AcpAdapter extends LlmAdapter {
       return
     if (this.promptCapabilitiesOf(provider) !== undefined)
       return
-    await this.agent(provider, profile).probeCapabilities(signal).catch((error: unknown) => {
+    await this.primaryProcess(provider, profile).probeCapabilities(signal).catch((error: unknown) => {
       this.host.logger.warn(`${PLUGIN_ID}: asking ACP agent "${provider}" which content it accepts failed`, error)
     })
   }
@@ -315,122 +332,180 @@ export class AcpAdapter extends LlmAdapter {
       yield { type: 'finish', reason: { kind: 'aborted', failure: failure('ABORTED', 'request aborted before start') } }
       return
     }
-    const agent = this.agent(route, profile)
     const purpose = Reflect.get(options, 'purpose') as string | undefined
     const dshSessionId = options.sessionId as string | undefined
     const ephemeral = dshSessionId === undefined || purpose !== undefined
+    const perSession = profile.processMode === 'per-session'
+    const pool = this.pool(route, profile)
     const key = `${route}\u0000${dshSessionId ?? ''}`
     const cwd = this.cwdOf(dshSessionId, profile)
     const conversation = conversationOf(options)
     const system = profile.systemPrompt === 'forward' ? systemText(options) : undefined
-
     const effort = options.reasoningEffort as string | undefined
+
+    let agent: AcpAgentProcess
+    let createdFreshChat = false
+    let committed = false
     let images: PromptImages = { read: new Map(), wanted: new Map() }
     let binding = ephemeral ? undefined : this.bindings.get(key)
-    let reused = binding !== undefined && binding.session.generation === agent.generation && binding.cwd === cwd && binding.model === options.model
-    const consumedBefore = reused ? binding!.consumed : []
-    let prompt = reused ? incrementalPrompt(conversation, consumedBefore, route, images) : undefined
-    if (prompt === undefined || binding === undefined) {
-      reused = false
-      if (binding !== undefined)
-        agent.closeSession(binding.session)
-      const session = await agent.newSession(cwd, signal)
-      await agent.selectModel(session, options.model, signal)
-      binding = { session, cwd, model: options.model, consumed: [], usage: undefined }
-      images = { read: new Map(), wanted: new Map() }
-      prompt = fullPrompt(conversation, system, images)
-    }
-    const wantedEffort = effort ?? binding.session.efforts?.initial
-    if (wantedEffort !== undefined)
-      await agent.selectEffort(binding.session, wantedEffort, signal)
-    if (images.wanted.size > 0 && agent.supportsImages) {
-      images = { read: await this.readImages(images.wanted, signal), wanted: new Map() }
-      prompt = reused ? incrementalPrompt(conversation, consumedBefore, route, images) ?? prompt : fullPrompt(conversation, system, images)
-    }
-    if (!ephemeral)
-      this.bindings.set(key, binding)
-    binding.consumed = consumedIds(conversation)
+    let reused = false
+    let consumedBefore: string[] = []
+    let prompt: AcpContentBlock[] | undefined
 
-    const session = binding.session
-    const translator = new ChunkTranslator(profile.showToolCalls)
-    const queue: StreamChunk[] = []
-    let outcome: Outcome | undefined
-    let wake: (() => void) | undefined
-    const notify = (): void => {
-      wake?.()
-      wake = undefined
+    if (perSession && ephemeral) {
+      agent = this.createProcess(route, profile, pool.facts)
+      pool.ephemeral.add(agent)
     }
-    const settle = (next: Outcome): void => {
-      outcome ??= next
-      notify()
-    }
-
-    const facts: TurnFacts = { permissions: { dshSessionId, signal, tools: new Map() }, usage: undefined, cancelRequested: false }
-
-    let idleTimer: NodeJS.Timeout | undefined
-    const armIdle = (): void => {
-      if (profile.idleTimeoutMs <= 0)
-        return
-      clearTimeout(idleTimer)
-      idleTimer = setTimeout(() => {
-        facts.cancelRequested = true
-        agent.cancel(session)
-        settle({ kind: 'timeout' })
-      }, profile.idleTimeoutMs)
-    }
-    let cancelTimer: NodeJS.Timeout | undefined
-    const onAbort = (): void => {
-      facts.cancelRequested = true
-      agent.cancel(session)
-      cancelTimer = setTimeout(() => settle({ kind: 'aborted' }), CANCEL_GRACE_MS)
-    }
-
-    this.turns.set(session.sessionId, facts.permissions)
-    signal?.addEventListener('abort', onAbort, { once: true })
-    armIdle()
-    const model = binding.model
-    agent.prompt(session, prompt, (update) => {
-      armIdle()
-      noteToolCall(facts.permissions.tools, update)
-      if (update.sessionUpdate === 'usage_update') {
-        if (update.size > 0)
-          this.contextWindows.set(route, model, update.size)
-        const call = metaUsage(update._meta)
-        if (call !== undefined)
-          facts.usage = addUsage(facts.usage, call)
+    else if (perSession) {
+      const existing = pool.sessions.get(dshSessionId!)
+      if (existing !== undefined && binding !== undefined && binding.session.generation === existing.generation && binding.cwd === cwd && binding.model === options.model) {
+        consumedBefore = binding.consumed
+        prompt = incrementalPrompt(conversation, consumedBefore, route, images)
+        reused = prompt !== undefined
       }
-      else if (update.sessionUpdate === 'config_option_update') {
-        applyConfigOptions(session, update.configOptions)
+      if (reused) {
+        agent = existing!
       }
-      queue.push(...translator.push(update))
-      notify()
-    }).then(
-      response => settle({ kind: 'response', response }),
-      error => settle({ kind: 'error', error }),
-    )
+      else {
+        // Single-session agents replace or stall the current session on a second `session/new`,
+        // so rebuilding a binding starts a fresh process instead of reusing the old connection.
+        existing?.dispose()
+        this.bindings.delete(key)
+        binding = undefined
+        agent = this.createProcess(route, profile, pool.facts)
+        pool.sessions.set(dshSessionId!, agent)
+        createdFreshChat = true
+      }
+    }
+    else {
+      agent = this.primaryProcess(route, profile)
+      reused = binding !== undefined && binding.session.generation === agent.generation && binding.cwd === cwd && binding.model === options.model
+      consumedBefore = reused ? binding!.consumed : []
+      prompt = reused ? incrementalPrompt(conversation, consumedBefore, route, images) : undefined
+      if (prompt === undefined)
+        reused = false
+    }
 
     try {
-      while (true) {
-        while (queue.length > 0)
-          yield queue.shift()!
-        if (outcome !== undefined)
-          break
-        await new Promise<void>((resolve) => {
-          wake = resolve
-        })
+      if (!reused || binding === undefined || prompt === undefined) {
+        reused = false
+        if (!perSession && binding !== undefined)
+          agent.closeSession(binding.session)
+        const session = await agent.newSession(cwd, signal)
+        await agent.selectModel(session, options.model, signal)
+        binding = { session, cwd, model: options.model, consumed: [], usage: undefined }
+        images = { read: new Map(), wanted: new Map() }
+        prompt = fullPrompt(conversation, system, images)
       }
-      yield* translator.close()
-      yield* this.finish(outcome, translator, binding, ephemeral, signal, facts)
+      const wantedEffort = effort ?? binding.session.efforts?.initial
+      if (wantedEffort !== undefined)
+        await agent.selectEffort(binding.session, wantedEffort, signal)
+      if (images.wanted.size > 0 && agent.supportsImages) {
+        images = { read: await this.readImages(images.wanted, signal), wanted: new Map() }
+        prompt = reused ? incrementalPrompt(conversation, consumedBefore, route, images) ?? prompt : fullPrompt(conversation, system, images)
+      }
+      if (!ephemeral) {
+        if (this.routes.get(route) !== pool || (perSession && pool.sessions.get(dshSessionId!) !== agent))
+          throw new LlmError(`${PLUGIN_ID}: ACP agent "${route}" restarted during the request`, 'TRANSPORT')
+        this.bindings.set(key, binding)
+        committed = true
+      }
+      binding.consumed = consumedIds(conversation)
+
+      const session = binding.session
+      const processTurns = this.turns.get(agent)
+      const translator = new ChunkTranslator(profile.showToolCalls)
+      const queue: StreamChunk[] = []
+      let outcome: Outcome | undefined
+      let wake: (() => void) | undefined
+      const notify = (): void => {
+        wake?.()
+        wake = undefined
+      }
+      const settle = (next: Outcome): void => {
+        outcome ??= next
+        notify()
+      }
+
+      const facts: TurnFacts = { permissions: { dshSessionId, signal, tools: new Map() }, usage: undefined, cancelRequested: false }
+
+      let idleTimer: NodeJS.Timeout | undefined
+      const armIdle = (): void => {
+        if (profile.idleTimeoutMs <= 0)
+          return
+        clearTimeout(idleTimer)
+        idleTimer = setTimeout(() => {
+          facts.cancelRequested = true
+          agent.cancel(session)
+          settle({ kind: 'timeout' })
+        }, profile.idleTimeoutMs)
+      }
+      let cancelTimer: NodeJS.Timeout | undefined
+      const onAbort = (): void => {
+        facts.cancelRequested = true
+        agent.cancel(session)
+        cancelTimer = setTimeout(() => settle({ kind: 'aborted' }), CANCEL_GRACE_MS)
+      }
+
+      processTurns?.set(session.sessionId, facts.permissions)
+      signal?.addEventListener('abort', onAbort, { once: true })
+      armIdle()
+      const model = binding.model
+      agent.prompt(session, prompt, (update) => {
+        armIdle()
+        noteToolCall(facts.permissions.tools, update)
+        if (update.sessionUpdate === 'usage_update') {
+          if (update.size > 0)
+            this.contextWindows.set(route, model, update.size)
+          const call = metaUsage(update._meta)
+          if (call !== undefined)
+            facts.usage = addUsage(facts.usage, call)
+        }
+        else if (update.sessionUpdate === 'config_option_update') {
+          applyConfigOptions(session, update.configOptions)
+        }
+        queue.push(...translator.push(update))
+        notify()
+      }).then(
+        response => settle({ kind: 'response', response }),
+        error => settle({ kind: 'error', error }),
+      )
+
+      try {
+        while (true) {
+          while (queue.length > 0)
+            yield queue.shift()!
+          if (outcome !== undefined)
+            break
+          await new Promise<void>((resolve) => {
+            wake = resolve
+          })
+        }
+        yield* translator.close()
+        yield* this.finish(outcome, translator, binding, ephemeral, signal, facts)
+      }
+      finally {
+        clearTimeout(idleTimer)
+        clearTimeout(cancelTimer)
+        signal?.removeEventListener('abort', onAbort)
+        if (processTurns?.get(session.sessionId) === facts.permissions)
+          processTurns.delete(session.sessionId)
+        if (outcome === undefined)
+          agent.cancel(session)
+        if (ephemeral && !perSession)
+          agent.closeSession(session)
+      }
     }
     finally {
-      clearTimeout(idleTimer)
-      clearTimeout(cancelTimer)
-      signal?.removeEventListener('abort', onAbort)
-      this.turns.delete(session.sessionId)
-      if (outcome === undefined)
-        agent.cancel(session)
-      if (ephemeral)
-        agent.closeSession(session)
+      if (perSession && ephemeral) {
+        pool.ephemeral.delete(agent)
+        agent.dispose()
+      }
+      else if (createdFreshChat && !committed) {
+        if (pool.sessions.get(dshSessionId!) === agent)
+          pool.sessions.delete(dshSessionId!)
+        agent.dispose()
+      }
     }
   }
 
@@ -494,27 +569,74 @@ export class AcpAdapter extends LlmAdapter {
     return { type: 'finish', reason: { kind: 'aborted', failure: failure('ABORTED', 'ACP agent cancelled the turn') } }
   }
 
-  private agent(route: string, profile: AcpAgentProfile): AcpAgentProcess {
-    const existing = this.agents.get(route)
+  private pool(route: string, profile: AcpAgentProfile): RoutePool {
+    const existing = this.routes.get(route)
     if (existing !== undefined)
-      return existing.process
+      return existing
+    const created: RoutePool = {
+      mode: profile.processMode,
+      facts: spawnFacts(profile),
+      primary: undefined,
+      sessions: new Map(),
+      ephemeral: new Set(),
+    }
+    this.routes.set(route, created)
+    return created
+  }
+
+  private primaryProcess(route: string, profile: AcpAgentProfile): AcpAgentProcess {
+    const pool = this.pool(route, profile)
+    pool.primary ??= this.createProcess(route, profile, pool.facts)
+    return pool.primary
+  }
+
+  private metadataProcess(provider: string): AcpAgentProcess | undefined {
+    const pool = this.routes.get(provider)
+    if (pool === undefined)
+      return undefined
+    if (pool.primary !== undefined)
+      return pool.primary
+    for (const process of pool.sessions.values()) {
+      if (process.advertisedModels !== undefined || process.defaultModel !== undefined)
+        return process
+    }
+    return undefined
+  }
+
+  private createProcess(route: string, profile: AcpAgentProfile, facts: string): AcpAgentProcess {
+    const turns = new Map<string, PermissionTurn>()
     const process = new AcpAgentProcess({
       route,
       profile: () => this.profiles().get(route) ?? profile,
       logger: this.host.logger,
       // Remember the handshake answer against the facts that produced it: a route repointed
       // at another command answers for another agent.
-      onCapabilities: capabilities => this.capabilities.set(route, this.agents.get(route)?.facts ?? spawnFacts(profile), capabilities),
+      onCapabilities: (capabilities) => {
+        const current = this.profiles().get(route)
+        if (current !== undefined && spawnFacts(current) === facts)
+          this.capabilities.set(route, facts, capabilities)
+      },
       onPermission: (sessionId, request) => decidePermission(
         this.host,
         route,
         (this.profiles().get(route) ?? profile).permission,
-        this.turns.get(sessionId),
+        turns.get(sessionId),
         request,
       ),
     })
-    this.agents.set(route, { process, facts: spawnFacts(profile) })
+    this.turns.set(process, turns)
     return process
+  }
+
+  private disposePool(pool: RoutePool): void {
+    pool.primary?.dispose()
+    pool.primary = undefined
+    for (const process of pool.sessions.values())
+      process.dispose()
+    pool.sessions.clear()
+    for (const process of pool.ephemeral)
+      process.dispose()
+    pool.ephemeral.clear()
   }
 
   private cwdOf(dshSessionId: string | undefined, profile: AcpAgentProfile): string {

@@ -4,7 +4,7 @@ import type { AgentDraft, AgentRow, AgentsSnapshot, DraftValidation } from './ag
 import { ROUTE_PATTERN } from '../constants/index.ts'
 
 /** Profile keys the editor owns; everything else in a stored profile is carried over untouched. */
-const EDITED_KEYS = ['displayName', 'command', 'args', 'env', 'authMethod', 'permission', 'imageInput', 'models'] as const
+const EDITED_KEYS = ['displayName', 'command', 'args', 'env', 'authMethod', 'permission', 'imageInput', 'processMode', 'models'] as const
 
 type JsonObject = Record<string, JsonValue>
 
@@ -56,6 +56,7 @@ function profileOf(raw: JsonObject): AcpAgentProfile {
     discoverModels: raw.discoverModels !== false,
     permission: permission === 'allow' || permission === 'read-only' || permission === 'reject' ? permission : 'ask',
     imageInput: imageInput === 'force' || imageInput === 'off' ? imageInput : 'auto',
+    processMode: raw.processMode === 'per-session' ? 'per-session' : 'shared',
     systemPrompt: raw.systemPrompt === 'forward' ? 'forward' : 'drop',
     showToolCalls: raw.showToolCalls !== false,
     contextWindow: typeof raw.contextWindow === 'number' ? raw.contextWindow : 0,
@@ -108,7 +109,7 @@ export function parseEnv(text: string): { ok: true, env: Record<string, string> 
 }
 
 export function emptyDraft(): AgentDraft {
-  return { originalRoute: null, route: '', displayName: '', command: '', args: '', env: '', authMethod: '', permission: 'ask', imageInput: 'auto', models: [] }
+  return { originalRoute: null, route: '', displayName: '', command: '', args: '', env: '', authMethod: '', permission: 'ask', imageInput: 'auto', processMode: 'shared', models: [] }
 }
 
 export function draftOf(row: AgentRow): AgentDraft {
@@ -123,6 +124,7 @@ export function draftOf(row: AgentRow): AgentDraft {
     authMethod: profile.authMethod ?? '',
     permission: profile.permission,
     imageInput: profile.imageInput,
+    processMode: profile.processMode,
     models: profile.models.map(model => ({ ...model })),
   }
 }
@@ -179,6 +181,7 @@ export function validateDraft(draft: AgentDraft, rows: readonly AgentRow[]): Dra
     ...authMethod.length > 0 ? { authMethod } : {},
     permission: draft.permission,
     ...draft.imageInput === 'auto' ? {} : { imageInput: draft.imageInput },
+    ...draft.processMode === 'shared' ? {} : { processMode: draft.processMode },
     ...draft.models.length > 0 ? { models: draft.models.map(modelJson) } : {},
   }
   return { ok: true, route, profile }
